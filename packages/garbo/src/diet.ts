@@ -34,6 +34,7 @@ import {
   myThrall,
   npcPrice,
   numericModifier,
+  overdrink,
   print,
   putCloset,
   retrieveItem,
@@ -219,7 +220,7 @@ function buskForSaltyMouth() {
   }
 }
 
-function drinkSafe(qty: number, item: Item) {
+function drinkSafe(qty: number, item: Item, allowOverdrink = false) {
   const prevDrunk = myInebriety();
   if (have($skill`The Ode to Booze`)) {
     if (!have($effect`Ode to Booze`) && getSongCount() >= getSongLimit()) {
@@ -234,13 +235,14 @@ function drinkSafe(qty: number, item: Item) {
       );
     }
   }
+  const drinkFunction = allowOverdrink ? overdrink : drink;
   consumeWhileRespectingMoonRestaurant(() => {
     if (item.notes?.includes("BEER") && canBusk()) {
       for (let i = 0; i < qty; i++) {
         buskForSaltyMouth();
-        if (!drink(1, item)) throw "Failed to drink safely";
+        if (!drinkFunction(1, item)) throw "Failed to drink safely";
       }
-    } else if (!drink(qty, item)) throw "Failed to drink safely";
+    } else if (!drinkFunction(qty, item)) throw "Failed to drink safely";
   }, item);
 
   if (item.inebriety === 1 && prevDrunk === qty + myInebriety() - 1) {
@@ -258,6 +260,7 @@ function consumeSafe(
   item: Item,
   additionalValue?: number,
   skipAcquire?: boolean,
+  allowOverdrink?: boolean,
 ) {
   const spleenCleaned = spleenCleaners.get(item);
   if (spleenCleaned && mySpleenUse() < spleenCleaned) {
@@ -284,7 +287,7 @@ function consumeSafe(
     return;
   }
   if (itemType(item) === "booze" || item === frostyMug) {
-    drinkSafe(qty, item);
+    drinkSafe(qty, item, allowOverdrink);
     if (excessAmount > 0) takeCloset(item, excessAmount);
     return;
   }
@@ -492,6 +495,18 @@ const stomachLiverCleaners = new Map([
   [$item`The Plumber's mushroom stew`, [3, -1]],
   [$item`The Mad Liquor`, [-1, 3]],
 ]);
+
+function remainingLiverCleaning(diet: Diet<Note>): number {
+  return sum(diet.entries, ({ menuItems, quantity }) => {
+    const consumable = menuItems[menuItems.length - 1];
+    const cleaning = consumable
+      ? stomachLiverCleaners.get(consumable.item)
+      : undefined;
+    if (!cleaning) return 0;
+    const [, inebriety] = cleaning;
+    return quantity * Math.max(0, -inebriety);
+  });
+}
 
 function legendaryPizzaToMenu(
   pizzas: { item: Item; pref: string }[],
@@ -1234,17 +1249,25 @@ export function consumeDiet(diet: Diet<Note>, name: DietName): void {
   let lastCapacities = [-1, -1, -1];
   let currentQuantity = sum(diet.entries, "quantity");
   let lastQuantity = -1;
+  // When a round makes no progress, escalate through rescue levels instead of
+  // throwing immediately (#2247): level 1 permits partially wasted
+  // organ-cleaning; level 2 additionally permits overdrinking a stomach/liver
+  // cleaner when the remaining diet cleans enough drunkenness to end at or
+  // below the liver limit. Throw only if a level-2 round still makes no
+  // progress.
+  let rescueLevel = 0;
   while (currentQuantity > 0) {
-    if (
+    const stalled =
       arrayEquals(lastOrgans, organs()) &&
       arrayEquals(lastCapacities, capacities()) &&
-      lastQuantity === currentQuantity
-    ) {
+      lastQuantity === currentQuantity;
+    if (stalled && rescueLevel >= 2) {
       print();
       printDiet(diet, "REMAINING");
       print();
       throw "Failed to consume some diet item.";
     }
+    rescueLevel = stalled ? rescueLevel + 1 : 0;
     lastOrgans = organs();
     lastCapacities = capacities();
     lastQuantity = currentQuantity;
@@ -1269,9 +1292,13 @@ export function consumeDiet(diet: Diet<Note>, name: DietName): void {
         ) {
           countToConsume = 1;
         } else if (menuItem.organ && menuItem.size > 0) {
+          // A level-2 rescue can overdrink, driving booze capacity negative;
+          // without the clamp countToConsume would go negative, pass the
+          // === 0 skip check below, and the loop would consume a negative
+          // count.
           countToConsume = Math.min(
             countToConsume,
-            Math.floor(capacity[menuItem.organ] / menuItem.size),
+            Math.max(0, Math.floor(capacity[menuItem.organ] / menuItem.size)),
           );
         }
         logprint(`Based on organ size, planning to consume ${countToConsume}.`);
@@ -1298,6 +1325,40 @@ export function consumeDiet(diet: Diet<Note>, name: DietName): void {
           logprint(
             `Based on organ-cleaning, planning to consume ${countToConsume}.`,
           );
+        }
+      }
+
+      let rescueOverdrink = false;
+      if (countToConsume === 0 && rescueLevel >= 1) {
+        const consumable = menuItems[menuItems.length - 1];
+        const cleaning = consumable
+          ? stomachLiverCleaners.get(consumable.item)
+          : undefined;
+        if (cleaning) {
+          const [fullness, inebriety] = cleaning;
+          const fitsOwnOrgan =
+            (fullness <= 0 || fullnessLimit() - myFullness() >= fullness) &&
+            (inebriety <= 0 || inebrietyLimit() - myInebriety() >= inebriety);
+          if (fitsOwnOrgan) {
+            countToConsume = 1;
+            print(
+              `Diet stalled; consuming ${consumable.item} and accepting partially wasted organ-cleaning.`,
+              HIGHLIGHT,
+            );
+          } else if (
+            rescueLevel >= 2 &&
+            inebriety > 0 &&
+            itemType(consumable.item) === "booze" &&
+            myInebriety() <= inebrietyLimit() &&
+            inebriety - getRemainingLiver() <= remainingLiverCleaning(diet)
+          ) {
+            countToConsume = 1;
+            rescueOverdrink = true;
+            print(
+              `Diet stalled; overdrinking ${consumable.item} — the remaining diet cleans enough drunkenness to get back to the liver limit.`,
+              HIGHLIGHT,
+            );
+          }
         }
       }
 
@@ -1435,7 +1496,13 @@ export function consumeDiet(diet: Diet<Note>, name: DietName): void {
         } else if (itemAction) {
           itemAction(countToConsume, menuItem);
         } else {
-          consumeSafe(countToConsume, menuItem.item, menuItem.additionalValue);
+          consumeSafe(
+            countToConsume,
+            menuItem.item,
+            menuItem.additionalValue,
+            undefined,
+            rescueOverdrink,
+          );
         }
       }
       dietEntry.quantity -= countToConsume;
